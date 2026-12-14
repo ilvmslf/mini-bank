@@ -6,7 +6,9 @@ import bank.domain.AccountNumber;
 import bank.domain.BankAccount;
 import bank.domain.DebitAccount;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -15,23 +17,130 @@ import java.util.concurrent.TimeUnit;
 public class ThreadPoolBankSimulation {
 
     private static final int REQUEST_COUNT = 1200;
-    private static final int POOL_SIZE = 4;
+    private static final int FIXED_POOL_SIZE = 4;
+
+    private record RunResult(
+            String mode,
+            double milliseconds,
+            int uniqueWorkers,
+            int peakOutstanding,
+            int received,
+            int submitted,
+            int completed,
+            long successful,
+            long rejected,
+            long errors,
+            boolean invariantOk
+    ) {
+    }
 
     public static void main(String[] args)
             throws InterruptedException {
 
-        List<BankAccount> accounts = List.of(
-                createAccount("1000000001"),
-                createAccount("1000000002"),
-                createAccount("1000000003"),
-                createAccount("1000000004"),
-                createAccount("1000000005")
+        String selectedMode =
+                args.length == 0
+                        ? "all"
+                        : args[0].toLowerCase(Locale.ROOT);
+
+        List<String> modes;
+
+        switch (selectedMode) {
+            case "single":
+            case "fixed":
+            case "cached":
+                modes = List.of(selectedMode);
+                break;
+
+            case "all":
+                modes = List.of(
+                        "single",
+                        "fixed",
+                        "cached"
+                );
+                break;
+
+            default:
+                throw new IllegalArgumentException(
+                        "Mode must be: single, fixed, cached or all"
+                );
+        }
+
+        // Одна и та же последовательность заявок
+        // используется для всех режимов.
+        List<TransferRequest> requests =
+                createRequests();
+
+        List<RunResult> results =
+                new ArrayList<>();
+
+        for (String mode : modes) {
+            results.add(
+                    runExperiment(mode, requests)
+            );
+        }
+
+        System.out.println();
+        System.out.println("=== EXECUTOR COMPARISON ===");
+
+        System.out.printf(
+                "%-8s %12s %10s %14s%n",
+                "Mode",
+                "Time (ms)",
+                "Workers",
+                "Peak pending"
         );
 
+        for (RunResult result : results) {
+            System.out.printf(
+                    Locale.US,
+                    "%-8s %12.2f %10d %14d%n",
+                    result.mode(),
+                    result.milliseconds(),
+                    result.uniqueWorkers(),
+                    result.peakOutstanding()
+            );
+        }
+
+        System.out.println();
+
+        for (RunResult result : results) {
+            System.out.println(
+                    result.mode()
+                            + ": invariant="
+                            + (result.invariantOk()
+                            ? "OK"
+                            : "BROKEN")
+                            + ", received="
+                            + result.received()
+                            + ", submitted="
+                            + result.submitted()
+                            + ", completed="
+                            + result.completed()
+                            + ", success="
+                            + result.successful()
+                            + ", rejected="
+                            + result.rejected()
+                            + ", errors="
+                            + result.errors()
+            );
+        }
+    }
+
+    private static RunResult runExperiment(
+            String mode,
+            List<TransferRequest> requests)
+            throws InterruptedException {
+
+        List<BankAccount> accounts =
+                createAccounts();
+
+        // Для каждого режима создаём новый банк
+        // с одинаковыми начальными балансами.
         ConcurrentBank bank =
                 new ConcurrentBank(accounts);
 
-        double initialTotal = bank.totalBalance();
+        double initialTotal =
+                bank.totalBalance();
 
         BankTransferProcessor processor =
                 new BankTransferProcessor(
@@ -39,9 +148,8 @@ public class ThreadPoolBankSimulation {
                         accounts
                 );
 
-        // Создаём пул из четырёх рабочих потоков.
         ExecutorService executor =
-                Executors.newFixedThreadPool(POOL_SIZE);
+                createExecutor(mode);
 
         TransferDispatcher dispatcher =
                 new TransferDispatcher(
@@ -49,22 +157,21 @@ public class ThreadPoolBankSimulation {
                         processor
                 );
 
+        System.out.println();
+        System.out.println(
+                "=== RUNNING " + mode.toUpperCase(Locale.ROOT) + " ==="
+        );
+
+        long startTime = System.nanoTime();
+
         try {
-            // Отправляем 1200 заявок.
-            for (int i = 1; i <= REQUEST_COUNT; i++) {
-
-                TransferRequest request =
-                        createRequest(i);
-
+            for (TransferRequest request : requests) {
                 dispatcher.dispatch(request);
             }
-
         } finally {
-            // После отправки запрещаем новые задачи.
             executor.shutdown();
         }
 
-        // Ждём выполнения принятых задач.
         boolean finished;
 
         try {
@@ -82,58 +189,61 @@ public class ThreadPoolBankSimulation {
             executor.shutdownNow();
 
             throw new IllegalStateException(
-                    "Executor did not finish in time"
+                    "Executor timeout in mode: " + mode
             );
         }
 
-        double finalTotal = bank.totalBalance();
+        long endTime = System.nanoTime();
 
-        Map<Long, TransferResult> results =
+        double milliseconds =
+                (endTime - startTime) / 1_000_000.0;
+
+        double finalTotal =
+                bank.totalBalance();
+
+        Map<Long, TransferResult> resultMap =
                 dispatcher.getResults();
 
-        long success = results.values().stream()
-                .filter(result ->
-                        result.status()
-                                == TransferResult.Status.SUCCESS
-                )
-                .count();
+        long successful =
+                resultMap.values().stream()
+                        .filter(result ->
+                                result.status()
+                                        == TransferResult.Status.SUCCESS
+                        )
+                        .count();
 
-        long rejected = results.values().stream()
-                .filter(result ->
-                        result.status()
-                                == TransferResult.Status.REJECTED
-                )
-                .count();
+        long rejected =
+                resultMap.values().stream()
+                        .filter(result ->
+                                result.status()
+                                        == TransferResult.Status.REJECTED
+                        )
+                        .count();
 
-        long errors = results.values().stream()
-                .filter(result ->
-                        result.status()
-                                == TransferResult.Status.ERROR
-                )
-                .count();
+        long errors =
+                resultMap.values().stream()
+                        .filter(result ->
+                                result.status()
+                                        == TransferResult.Status.ERROR
+                        )
+                        .count();
 
-        System.out.println();
-        System.out.println("=== DISPATCHER REPORT ===");
-
-        System.out.println(
-                "Received requests: " + dispatcher.getReceived()
-        );
-
-        System.out.println(
-                "Submitted requests: " + dispatcher.getSubmitted()
-        );
+        boolean invariantOk =
+                Double.compare(
+                        initialTotal,
+                        finalTotal
+                ) == 0;
 
         System.out.println(
-                "Completed requests: " + dispatcher.getCompleted()
+                "Worker names: "
+                        + dispatcher.getWorkerNames()
         );
 
-        System.out.println(
-                "Stored results: " + results.size()
+        System.out.printf(
+                Locale.US,
+                "Duration: %.2f ms%n",
+                milliseconds
         );
-
-        System.out.println("Success: " + success);
-        System.out.println("Rejected: " + rejected);
-        System.out.println("Errors: " + errors);
 
         System.out.printf(
                 "Initial total: %.0f%n",
@@ -145,16 +255,66 @@ public class ThreadPoolBankSimulation {
                 finalTotal
         );
 
-        System.out.println(
-                "Bank invariant: "
-                        + (Double.compare(initialTotal, finalTotal) == 0
-                        ? "OK"
-                        : "BROKEN")
-        );
+        if (dispatcher.getSubmitted() != requests.size()
+                || dispatcher.getCompleted() != requests.size()
+                || resultMap.size() != requests.size()) {
 
-        System.out.println(
-                "Executor terminated: "
-                        + executor.isTerminated()
+            throw new IllegalStateException(
+                    "Some requests were not completed"
+            );
+        }
+
+        if (!invariantOk) {
+            throw new IllegalStateException(
+                    "Bank invariant broken in mode: " + mode
+            );
+        }
+
+        return new RunResult(
+                mode,
+                milliseconds,
+                dispatcher.getUniqueWorkerCount(),
+                dispatcher.getPeakOutstanding(),
+                dispatcher.getReceived(),
+                dispatcher.getSubmitted(),
+                dispatcher.getCompleted(),
+                successful,
+                rejected,
+                errors,
+                invariantOk
+        );
+    }
+
+    private static ExecutorService createExecutor(
+            String mode) {
+
+        return switch (mode) {
+            case "single" ->
+                    Executors.newSingleThreadExecutor();
+
+            case "fixed" ->
+                    Executors.newFixedThreadPool(
+                            FIXED_POOL_SIZE
+                    );
+
+            case "cached" ->
+                    Executors.newCachedThreadPool();
+
+            default ->
+                    throw new IllegalArgumentException(
+                            "Unknown mode: " + mode
+                    );
+        };
+    }
+
+    private static List<BankAccount> createAccounts() {
+
+        return List.of(
+                createAccount("1000000001"),
+                createAccount("1000000002"),
+                createAccount("1000000003"),
+                createAccount("1000000004"),
+                createAccount("1000000005")
         );
     }
 
@@ -168,47 +328,53 @@ public class ThreadPoolBankSimulation {
         );
     }
 
-    private static TransferRequest createRequest(int id) {
+    private static List<TransferRequest> createRequests() {
 
-        String from =
-                "100000000" + ((id % 5) + 1);
+        List<TransferRequest> requests =
+                new ArrayList<>();
 
-        String to =
-                "100000000" + (((id + 1) % 5) + 1);
+        for (int id = 1; id <= REQUEST_COUNT; id++) {
 
-        // Намеренно ошибочные заявки.
-        if (id % 12 == 0) {
-            return new TransferRequest(
-                    id, from, to, 0
-            );
+            String from =
+                    "100000000" + ((id % 5) + 1);
+
+            String to =
+                    "100000000" + (((id + 1) % 5) + 1);
+
+            TransferRequest request;
+
+            if (id % 12 == 0) {
+                request = new TransferRequest(
+                        id, from, to, 0
+                );
+
+            } else if (id % 12 == 1) {
+                request = new TransferRequest(
+                        id, "9999999999", to, 500
+                );
+
+            } else if (id % 12 == 2) {
+                request = new TransferRequest(
+                        id, from, to, 200_000
+                );
+
+            } else if (id % 12 == 3) {
+                request = new TransferRequest(
+                        id, from, to, -100
+                );
+
+            } else {
+                request = new TransferRequest(
+                        id,
+                        from,
+                        to,
+                        (id % 100) + 1
+                );
+            }
+
+            requests.add(request);
         }
 
-        if (id % 12 == 1) {
-            return new TransferRequest(
-                    id, "9999999999", to, 500
-            );
-        }
-
-        if (id % 12 == 2) {
-            return new TransferRequest(
-                    id, from, to, 200_000
-            );
-        }
-
-        if (id % 12 == 3) {
-            return new TransferRequest(
-                    id, from, to, -100
-            );
-        }
-
-        // Корректные, иногда повторяющиеся заявки.
-        double amount = (id % 100) + 1;
-
-        return new TransferRequest(
-                id,
-                from,
-                to,
-                amount
-        );
+        return List.copyOf(requests);
     }
 }

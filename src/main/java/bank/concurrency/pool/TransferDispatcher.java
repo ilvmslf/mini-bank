@@ -22,7 +22,16 @@ public class TransferDispatcher {
     private final AtomicInteger completed =
             new AtomicInteger();
 
+    private final AtomicInteger outstanding =
+            new AtomicInteger();
+
+    private final AtomicInteger peakOutstanding =
+            new AtomicInteger();
+
     private final Set<Long> requestIds =
+            ConcurrentHashMap.newKeySet();
+
+    private final Set<String> workerNames =
             ConcurrentHashMap.newKeySet();
 
     private final Map<Long, TransferResult> results =
@@ -58,37 +67,56 @@ public class TransferDispatcher {
             );
         }
 
+        int currentOutstanding =
+                outstanding.incrementAndGet();
+
+        peakOutstanding.accumulateAndGet(
+                currentOutstanding,
+                Math::max
+        );
+
         try {
             executor.execute(() -> {
+
+                String workerName =
+                        Thread.currentThread().getName();
+
+                workerNames.add(workerName);
 
                 if (request.id() <= 10) {
                     System.out.println(
                             "[WORKER] request="
                                     + request.id()
                                     + " thread="
-                                    + Thread.currentThread().getName()
+                                    + workerName
                     );
                 }
-
-                TransferResult result;
 
                 try {
-                    result = processor.process(request);
-                } catch (RuntimeException exception) {
-                    result = new TransferResult(
-                            request.id(),
-                            TransferResult.Status.ERROR,
-                            exception.toString()
-                    );
-                }
+                    TransferResult result;
 
-                results.put(request.id(), result);
-                completed.incrementAndGet();
+                    try {
+                        result = processor.process(request);
+                    } catch (RuntimeException exception) {
+                        result = new TransferResult(
+                                request.id(),
+                                TransferResult.Status.ERROR,
+                                exception.toString()
+                        );
+                    }
+
+                    results.put(request.id(), result);
+
+                } finally {
+                    completed.incrementAndGet();
+                    outstanding.decrementAndGet();
+                }
             });
 
             submitted.incrementAndGet();
 
         } catch (RejectedExecutionException exception) {
+            outstanding.decrementAndGet();
             requestIds.remove(request.id());
             throw exception;
         }
@@ -104,6 +132,22 @@ public class TransferDispatcher {
 
     public int getCompleted() {
         return completed.get();
+    }
+
+    public int getOutstanding() {
+        return outstanding.get();
+    }
+
+    public int getPeakOutstanding() {
+        return peakOutstanding.get();
+    }
+
+    public int getUniqueWorkerCount() {
+        return workerNames.size();
+    }
+
+    public Set<String> getWorkerNames() {
+        return Set.copyOf(workerNames);
     }
 
     public Map<Long, TransferResult> getResults() {
