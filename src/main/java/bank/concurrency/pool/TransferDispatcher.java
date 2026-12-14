@@ -3,8 +3,10 @@ package bank.concurrency.pool;
 
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -51,7 +53,12 @@ public class TransferDispatcher {
         this.processor = processor;
     }
 
-    public void dispatch(TransferRequest request) {
+    /*
+     * Новый метод этапа 4.
+     * Возвращает Future с результатом заявки.
+     */
+    public Future<TransferResult> submit(
+            TransferRequest request) {
 
         received.incrementAndGet();
 
@@ -67,59 +74,74 @@ public class TransferDispatcher {
             );
         }
 
-        int currentOutstanding =
-                outstanding.incrementAndGet();
+        int pending = outstanding.incrementAndGet();
 
         peakOutstanding.accumulateAndGet(
-                currentOutstanding,
+                pending,
                 Math::max
         );
 
-        try {
-            executor.execute(() -> {
+        Callable<TransferResult> task = () -> {
 
-                String workerName =
-                        Thread.currentThread().getName();
+            String threadName =
+                    Thread.currentThread().getName();
 
-                workerNames.add(workerName);
+            workerNames.add(threadName);
 
-                if (request.id() <= 10) {
-                    System.out.println(
-                            "[WORKER] request="
-                                    + request.id()
-                                    + " thread="
-                                    + workerName
+            if (request.id() <= 10) {
+                System.out.println(
+                        "[WORKER] request="
+                                + request.id()
+                                + " thread="
+                                + threadName
+                );
+            }
+
+            try {
+                TransferResult result;
+
+                try {
+                    result = processor.process(request);
+                } catch (RuntimeException exception) {
+                    result = new TransferResult(
+                            request.id(),
+                            TransferResult.Status.ERROR,
+                            exception.toString()
                     );
                 }
 
-                try {
-                    TransferResult result;
+                results.put(request.id(), result);
 
-                    try {
-                        result = processor.process(request);
-                    } catch (RuntimeException exception) {
-                        result = new TransferResult(
-                                request.id(),
-                                TransferResult.Status.ERROR,
-                                exception.toString()
-                        );
-                    }
+                return result;
 
-                    results.put(request.id(), result);
+            } finally {
+                completed.incrementAndGet();
+                outstanding.decrementAndGet();
+            }
+        };
 
-                } finally {
-                    completed.incrementAndGet();
-                    outstanding.decrementAndGet();
-                }
-            });
+        try {
+            Future<TransferResult> future =
+                    executor.submit(task);
 
             submitted.incrementAndGet();
+
+            return future;
 
         } catch (RejectedExecutionException exception) {
             outstanding.decrementAndGet();
             requestIds.remove(request.id());
+
             throw exception;
         }
+    }
+
+    /*
+     * Старый метод сохраняем для совместимости
+     * с тестами этапов 1-3.
+     */
+    public void dispatch(TransferRequest request) {
+        submit(request);
     }
 
     public int getReceived() {
