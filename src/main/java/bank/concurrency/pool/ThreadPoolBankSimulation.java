@@ -10,14 +10,27 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 public class ThreadPoolBankSimulation {
 
     private static final int REQUEST_COUNT = 1200;
     private static final int FIXED_POOL_SIZE = 4;
+
+    private static final int MONITOR_INTERVAL_SECONDS = 1;
+
+    // Демонстрационная подача заявок порциями.
+    private static final int BATCH_SIZE = 20;
+    private static final long BATCH_PAUSE_MS = 40;
+
+    // false: сравнение пулов без искусственных пауз.
+    // true: демонстрация периодического монитора.
+    private static final boolean MONITOR_DEMO_MODE = true;
 
     private record RunResult(
             String mode,
@@ -30,7 +43,9 @@ public class ThreadPoolBankSimulation {
             long successful,
             long rejected,
             long errors,
-            boolean invariantOk
+            boolean invariantOk,
+            int monitorChecks,
+            int monitorViolations
     ) {
     }
 
@@ -65,8 +80,6 @@ public class ThreadPoolBankSimulation {
                 );
         }
 
-        // Одна и та же последовательность заявок
-        // используется для всех режимов.
         List<TransferRequest> requests =
                 createRequests();
 
@@ -107,21 +120,15 @@ public class ThreadPoolBankSimulation {
             System.out.println(
                     result.mode()
                             + ": invariant="
-                            + (result.invariantOk()
-                            ? "OK"
-                            : "BROKEN")
-                            + ", received="
-                            + result.received()
-                            + ", submitted="
-                            + result.submitted()
-                            + ", completed="
-                            + result.completed()
-                            + ", success="
-                            + result.successful()
-                            + ", rejected="
-                            + result.rejected()
-                            + ", errors="
-                            + result.errors()
+                            + (result.invariantOk() ? "OK" : "BROKEN")
+                            + ", received=" + result.received()
+                            + ", submitted=" + result.submitted()
+                            + ", completed=" + result.completed()
+                            + ", success=" + result.successful()
+                            + ", rejected=" + result.rejected()
+                            + ", errors=" + result.errors()
+                            + ", monitorChecks=" + result.monitorChecks()
+                            + ", violations=" + result.monitorViolations()
             );
         }
     }
@@ -134,8 +141,6 @@ public class ThreadPoolBankSimulation {
         List<BankAccount> accounts =
                 createAccounts();
 
-        // Для каждого режима создаём новый банк
-        // с одинаковыми начальными балансами.
         ConcurrentBank bank =
                 new ConcurrentBank(accounts);
 
@@ -157,40 +162,88 @@ public class ThreadPoolBankSimulation {
                         processor
                 );
 
+        ScheduledBankMonitor monitor =
+                new ScheduledBankMonitor(
+                        bank,
+                        dispatcher,
+                        initialTotal
+                );
+
+        ScheduledExecutorService scheduler =
+                Executors.newSingleThreadScheduledExecutor(
+                        runnable -> new Thread(
+                                runnable,
+                                "bank-scheduler-" + mode
+                        )
+                );
+
+        ScheduledFuture<?> monitorTask =
+                scheduler.scheduleAtFixedRate(
+                        monitor,
+                        0,
+                        MONITOR_INTERVAL_SECONDS,
+                        TimeUnit.SECONDS
+                );
+
         System.out.println();
         System.out.println(
-                "=== RUNNING " + mode.toUpperCase(Locale.ROOT) + " ==="
+                "=== RUNNING "
+                        + mode.toUpperCase(Locale.ROOT)
+                        + " ==="
         );
 
         long startTime = System.nanoTime();
 
         try {
-            for (TransferRequest request : requests) {
-                dispatcher.dispatch(request);
+
+            for (int i = 0; i < requests.size(); i++) {
+
+                dispatcher.dispatch(
+                        requests.get(i)
+                );
+
+                if (MONITOR_DEMO_MODE
+                        && (i + 1) % BATCH_SIZE == 0) {
+
+                    Thread.sleep(BATCH_PAUSE_MS);
+                }
             }
-        } finally {
+
+            // Больше заявки не принимаем.
             executor.shutdown();
-        }
 
-        boolean finished;
+            boolean finished =
+                    executor.awaitTermination(
+                            60,
+                            TimeUnit.SECONDS
+                    );
 
-        try {
-            finished = executor.awaitTermination(
-                    60,
+            if (!finished) {
+                throw new IllegalStateException(
+                        "Executor timeout: " + mode
+                );
+            }
+
+        } finally {
+
+            // В случае ошибки или прерывания
+            // тоже освобождаем ресурсы.
+            if (!executor.isTerminated()) {
+                executor.shutdownNow();
+            }
+
+            // Отменяем периодические проверки.
+            monitorTask.cancel(false);
+
+            // Останавливаем scheduler.
+            scheduler.shutdown();
+
+            if (!scheduler.awaitTermination(
+                    5,
                     TimeUnit.SECONDS
-            );
-        } catch (InterruptedException exception) {
-            executor.shutdownNow();
-            Thread.currentThread().interrupt();
-            throw exception;
-        }
-
-        if (!finished) {
-            executor.shutdownNow();
-
-            throw new IllegalStateException(
-                    "Executor timeout in mode: " + mode
-            );
+            )) {
+                scheduler.shutdownNow();
+            }
         }
 
         long endTime = System.nanoTime();
@@ -234,27 +287,6 @@ public class ThreadPoolBankSimulation {
                         finalTotal
                 ) == 0;
 
-        System.out.println(
-                "Worker names: "
-                        + dispatcher.getWorkerNames()
-        );
-
-        System.out.printf(
-                Locale.US,
-                "Duration: %.2f ms%n",
-                milliseconds
-        );
-
-        System.out.printf(
-                "Initial total: %.0f%n",
-                initialTotal
-        );
-
-        System.out.printf(
-                "Final total: %.0f%n",
-                finalTotal
-        );
-
         if (dispatcher.getSubmitted() != requests.size()
                 || dispatcher.getCompleted() != requests.size()
                 || resultMap.size() != requests.size()) {
@@ -266,9 +298,26 @@ public class ThreadPoolBankSimulation {
 
         if (!invariantOk) {
             throw new IllegalStateException(
-                    "Bank invariant broken in mode: " + mode
+                    "Bank invariant broken: " + mode
             );
         }
+
+        System.out.println();
+        System.out.println(
+                "[MONITOR] Scheduled task cancelled: "
+                        + monitorTask.isCancelled()
+        );
+
+        System.out.println(
+                "[MONITOR] Scheduler terminated: "
+                        + scheduler.isTerminated()
+        );
+
+        System.out.printf(
+                Locale.US,
+                "Duration: %.2f ms%n",
+                milliseconds
+        );
 
         return new RunResult(
                 mode,
@@ -281,7 +330,9 @@ public class ThreadPoolBankSimulation {
                 successful,
                 rejected,
                 errors,
-                invariantOk
+                invariantOk,
+                monitor.getChecks(),
+                monitor.getViolations()
         );
     }
 
